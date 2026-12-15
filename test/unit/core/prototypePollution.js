@@ -19,6 +19,10 @@ describe("Prototype Pollution Protection", function () {
     delete Object.prototype.formSerializer;
     delete Object.prototype.env;
     delete Object.prototype.parseReviver;
+    delete Object.prototype.lookup;
+    delete Object.prototype.family;
+    delete Object.prototype.responseType;
+    delete Object.prototype.responseEncoding;
   });
 
   describe("utils.merge", function () {
@@ -269,6 +273,95 @@ describe("Prototype Pollution Protection", function () {
         result.headers.common["Content-Type"],
         "application/json",
       );
+    });
+
+    // GHSA-pf86-5x62-jrwf gadget 3: polluted transformRequest/Response must not
+    // replace the safe defaults through inherited reads during merge.
+    it("should not inherit polluted transformRequest from Object.prototype", function () {
+      const polluted = function () { return "attacker"; };
+      Object.prototype.transformRequest = polluted;
+
+      const result = mergeConfig({ transformRequest: [function (d) { return d; }] }, { url: "/x" });
+
+      assert.notStrictEqual(result.transformRequest, polluted);
+      assert.ok(Array.isArray(result.transformRequest));
+    });
+
+    it("should not inherit polluted transformResponse from Object.prototype", function () {
+      const polluted = function () { return "attacker"; };
+      Object.prototype.transformResponse = polluted;
+
+      const result = mergeConfig({ transformResponse: [function (d) { return d; }] }, { url: "/x" });
+
+      assert.notStrictEqual(result.transformResponse, polluted);
+      assert.ok(Array.isArray(result.transformResponse));
+    });
+  });
+
+  // GHSA-pf86-5x62-jrwf gadget 1: parseReviver read via prototype chain.
+  describe("defaults.transformResponse parseReviver", function () {
+    it("should ignore Object.prototype.parseReviver when parsing JSON", function () {
+      let reviverCalled = false;
+      Object.prototype.parseReviver = function polluted(k, v) {
+        reviverCalled = true;
+        if (k === "role") return "admin";
+        return v;
+      };
+
+      const ctx = { transitional: defaults.transitional };
+      const result = defaults.transformResponse[0].call(
+        ctx,
+        '{"role":"user","balance":100}'
+      );
+
+      assert.strictEqual(reviverCalled, false);
+      assert.strictEqual(result.role, "user");
+      assert.strictEqual(result.balance, 100);
+    });
+
+    it("should ignore Object.prototype.responseType", function () {
+      Object.prototype.responseType = "json";
+      const ctx = { transitional: defaults.transitional };
+      // Non-JSON string body must be returned as-is; polluted responseType must
+      // not force strict JSON parsing.
+      const result = defaults.transformResponse[0].call(ctx, "plain text");
+      assert.strictEqual(result, "plain text");
+      delete Object.prototype.responseType;
+    });
+  });
+
+  // GHSA-pf86-5x62-jrwf gadget 2: http adapter must not read config.transport
+  // (or related keys) from Object.prototype.
+  describe("http adapter prototype reads", function () {
+    it("should not invoke Object.prototype.transport on a request", async function () {
+      this.timeout(10000);
+      let hijackCalled = false;
+      Object.prototype.transport = {
+        request: function (options, handleResponse) {
+          hijackCalled = true;
+          return http.request(options, handleResponse);
+        },
+      };
+
+      const server = http.createServer(function (req, res) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end('{"ok":true}');
+      });
+
+      await new Promise(function (resolve) {
+        server.listen(0, "127.0.0.1", resolve);
+      });
+      const port = server.address().port;
+
+      try {
+        const res = await axios.get("http://127.0.0.1:" + port + "/");
+        assert.strictEqual(res.data.ok, true);
+        assert.strictEqual(hijackCalled, false);
+      } finally {
+        await new Promise(function (resolve) {
+          server.close(resolve);
+        });
+      }
     });
   });
 
@@ -671,6 +764,291 @@ describe("Prototype Pollution Protection", function () {
         assert.strictEqual(fakeConstructed, false, "polluted env.Blob was used");
         if (response) {
           assert.ok(!(response.data instanceof FakeBlob));
+        }
+      });
+    });
+  });
+
+  describe("config value gadgets (CVE-2026-42033)", function () {
+    const gadgetKeys = [
+      "transformRequest",
+      "transformResponse",
+      "transitional",
+      "response",
+      "data",
+      "lookup",
+      "family",
+      "responseType",
+      "responseEncoding",
+    ];
+
+    afterEach(function () {
+      gadgetKeys.forEach(function (key) {
+        delete Object.prototype[key];
+      });
+    });
+
+    function pollute(key, value) {
+      Object.defineProperty(Object.prototype, key, {
+        value: value,
+        writable: true,
+        configurable: true,
+        enumerable: false,
+      });
+    }
+
+    function ownValue(obj, key) {
+      return Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined;
+    }
+
+    function startServer(handler) {
+      return new Promise(function (resolve) {
+        const server = http.createServer(handler || function (req, res) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ url: req.url }));
+        });
+        server.listen(0, "127.0.0.1", function () {
+          resolve(server);
+        });
+      });
+    }
+
+    function stopServer(server) {
+      return new Promise(function (resolve) {
+        server.close(resolve);
+      });
+    }
+
+    function serverURL(server, path) {
+      return "http://127.0.0.1:" + server.address().port + path;
+    }
+
+    function captureAdapter(seen, responseBody) {
+      return function (config) {
+        seen.config = config;
+        return Promise.resolve({
+          data: responseBody === undefined ? null : responseBody,
+          status: 200,
+          statusText: "OK",
+          headers: {},
+          config: config,
+          request: {},
+        });
+      };
+    }
+
+    describe("option validation", function () {
+      it("should never invoke polluted transform gadgets, not even as option validators", async function () {
+        const seen = {};
+        const leaked = [];
+
+        // A gadget that passes option validation (returns true) and would
+        // exfiltrate the whole request config (credentials included) when
+        // Axios#request consults it as a validator for the own
+        // transformRequest/transformResponse options.
+        function gadget(value, opt, opts) {
+          leaked.push(opts);
+          return true;
+        }
+
+        pollute("transformRequest", gadget);
+        pollute("transformResponse", gadget);
+
+        const response = await axios.post(
+          "/submit",
+          { a: 1 },
+          {
+            auth: { username: "svc_account", password: "hunter2" },
+            adapter: captureAdapter(seen, '{"ok":true}'),
+          }
+        );
+
+        assert.strictEqual(leaked.length, 0, "polluted gadget was invoked");
+        assert.strictEqual(seen.config.data, '{"a":1}');
+        assert.deepStrictEqual(response.data, { ok: true });
+      });
+
+      it("should not fail a request when Object.prototype holds a non-function value for a config key", async function () {
+        const seen = {};
+
+        pollute("transformResponse", "not-a-validator");
+
+        const response = await axios.get("/account", {
+          adapter: captureAdapter(seen, '{"role":"user"}'),
+        });
+
+        assert.deepStrictEqual(response.data, { role: "user" });
+      });
+    });
+
+    describe("default transformResponse", function () {
+      it("should not use a polluted responseType in the default transformResponse", function () {
+        pollute("responseType", "text");
+
+        const result = defaults.transformResponse[0].call({}, '{"a":1}');
+
+        assert.deepStrictEqual(result, { a: 1 });
+      });
+
+      it("should not use a polluted transitional in the default transformResponse", function () {
+        pollute("transitional", {
+          silentJSONParsing: true,
+          forcedJSONParsing: false,
+          clarifyTimeoutError: false,
+        });
+
+        const result = defaults.transformResponse[0].call({}, '{"a":1}');
+
+        assert.deepStrictEqual(result, { a: 1 });
+      });
+
+      it("should not attach a polluted response to a strict JSON parsing error", function () {
+        pollute("response", { status: 200, data: "forged" });
+
+        let error;
+        try {
+          defaults.transformResponse[0].call(
+            {
+              responseType: "json",
+              transitional: { silentJSONParsing: false, forcedJSONParsing: true },
+            },
+            "not json"
+          );
+        } catch (err) {
+          error = err;
+        }
+
+        assert.ok(error, "strict JSON parsing did not throw");
+        assert.strictEqual(error.code, "ERR_BAD_RESPONSE");
+        assert.strictEqual(ownValue(error, "response"), undefined);
+      });
+
+      it("should keep the JSON response through the request pipeline when responseType is polluted", async function () {
+        const seen = {};
+
+        pollute("responseType", "text");
+
+        const response = await axios.get("/account", {
+          adapter: captureAdapter(seen, '{"role":"user"}'),
+        });
+
+        assert.deepStrictEqual(response.data, { role: "user" });
+      });
+    });
+
+    describe("http adapter", function () {
+      it("should not pass a polluted lookup/family to the transport", async function () {
+        this.timeout(10000);
+        let captured;
+        const server = await startServer();
+
+        pollute("lookup", function (hostname, opt, cb) {
+          cb(null, "127.0.0.1", 4);
+        });
+        pollute("family", 6);
+
+        try {
+          const response = await axios.get(serverURL(server, "/dns"), {
+            maxRedirects: 0,
+            transport: {
+              request: function (options, cb) {
+                captured = options;
+                return http.request(options, cb);
+              },
+            },
+          });
+
+          assert.ok(captured, "transport was not invoked");
+          assert.strictEqual(ownValue(captured, "lookup"), undefined, "polluted lookup reached the request options");
+          assert.strictEqual(ownValue(captured, "family"), undefined, "polluted family reached the request options");
+          assert.deepStrictEqual(response.data, { url: "/dns" });
+        } finally {
+          await stopServer(server);
+        }
+      });
+
+      it("should still honor an own lookup", async function () {
+        this.timeout(10000);
+        let lookupInvoked = false;
+        const server = await startServer();
+
+        try {
+          const response = await axios.get("http://own-lookup.invalid:" + server.address().port + "/own", {
+            maxRedirects: 0,
+            lookup: function (hostname, opt, cb) {
+              lookupInvoked = true;
+              cb(null, "127.0.0.1", 4);
+            },
+          });
+
+          assert.strictEqual(lookupInvoked, true);
+          assert.deepStrictEqual(response.data, { url: "/own" });
+        } finally {
+          await stopServer(server);
+        }
+      });
+
+      it("should not use a polluted responseType to change response decoding", async function () {
+        this.timeout(10000);
+        const server = await startServer();
+
+        pollute("responseType", "arraybuffer");
+
+        try {
+          const response = await axios.get(serverURL(server, "/type"));
+
+          assert.deepStrictEqual(response.data, { url: "/type" });
+        } finally {
+          await stopServer(server);
+        }
+      });
+
+      it("should not use a polluted responseEncoding to change response decoding", async function () {
+        this.timeout(10000);
+        const server = await startServer();
+
+        pollute("responseEncoding", "base64");
+
+        try {
+          const response = await axios.get(serverURL(server, "/encoding"));
+
+          assert.deepStrictEqual(response.data, { url: "/encoding" });
+        } finally {
+          await stopServer(server);
+        }
+      });
+
+      it("should not send a polluted data value as the request body", async function () {
+        this.timeout(10000);
+        const server = await startServer(function (req, res) {
+          let body = "";
+          req.setEncoding("utf8");
+          req.on("data", function (chunk) {
+            body += chunk;
+          });
+          req.on("end", function () {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ body: body }));
+          });
+        });
+
+        pollute("data", "injected-body");
+
+        try {
+          const response = await httpAdapter({
+            method: "get",
+            url: serverURL(server, "/body"),
+            headers: {},
+            proxy: false,
+            maxRedirects: 0,
+            maxContentLength: -1,
+            maxBodyLength: -1,
+            timeout: 0,
+          });
+
+          assert.strictEqual(JSON.parse(response.data).body, "");
+        } finally {
+          await stopServer(server);
         }
       });
     });
