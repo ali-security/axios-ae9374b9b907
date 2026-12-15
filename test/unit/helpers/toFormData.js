@@ -208,9 +208,15 @@ describe('helpers::toFormData', function () {
     });
 
     it('should reject deeply nested params when building the request URL', function () {
+      // params depth is validated by mergeConfig before the serializer runs
       assert.throws(function () {
         axios.getUri({ url: 'http://example.com/', params: nest(REQUEST_DEPTH) });
-      }, assertDepthError);
+      }, function (err) {
+        assert.ok(err instanceof AxiosError, 'error must be AxiosError, not ' + (err && err.name));
+        assert.ok(!(err instanceof RangeError), 'must not overflow the call stack');
+        assert.strictEqual(err.code, AxiosError.ERR_BAD_OPTION_VALUE);
+        return true;
+      });
     });
 
     it('should reject deeply nested multipart/form-data request bodies', function () {
